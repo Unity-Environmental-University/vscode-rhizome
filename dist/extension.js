@@ -732,6 +732,63 @@ ${comment}
     vscode5.window.showErrorMessage(friendlyError);
   }
 };
+function reviewTarget(document, selection) {
+  const range = selection && !selection.isEmpty ? selection : void 0;
+  const fileText = document.getText();
+  const text = range ? document.getText(range) : fileText;
+  const lines = text.split(/\r?\n/);
+  if (range?.end.character === 0 && lines.length > 1) {
+    lines.pop();
+  }
+  return {
+    document,
+    version: document.version,
+    text,
+    isSelection: !!range,
+    firstLine: range?.start.line ?? 0,
+    lines,
+    fileLines: range ? fileText.split(/\r?\n/) : lines
+  };
+}
+async function approveReview(target, response, commentPrefix, showFile) {
+  const insertions = parseCommentInsertion(response, target.lines, commentPrefix).map((ins) => ({ ...ins, lineNumber: ins.lineNumber + target.firstLine }));
+  const choice = await vscode5.window.showInformationMessage(
+    "Found " + insertions.length + " suggested comments. Insert them?",
+    "Show Preview",
+    "Insert All",
+    "Cancel"
+  );
+  if (choice === "Show Preview") {
+    const preview = await vscode5.workspace.openTextDocument({
+      language: commentPrefix === "#" ? "python" : "typescript",
+      content: formatInsertionPreview(insertions, target.fileLines)
+    });
+    await vscode5.window.showTextDocument(preview);
+    return 0;
+  }
+  if (choice !== "Insert All") {
+    return 0;
+  }
+  const { document, version } = target;
+  if (showFile && !document.isClosed) {
+    await vscode5.window.showTextDocument(document);
+  }
+  if (document.isClosed || document.version !== version) {
+    vscode5.window.showWarningMessage("The reviewed document changed. Run Red Pen Review again.");
+    return 0;
+  }
+  const edits = insertions.sort((a, b) => b.lineNumber - a.lineNumber).map((ins) => {
+    const pos = new vscode5.Position(ins.lineNumber, 0);
+    return new vscode5.TextEdit(new vscode5.Range(pos, pos), commentPrefix + " \u{1F534} " + ins.comment + "\n");
+  });
+  const workspaceEdit = new vscode5.WorkspaceEdit();
+  workspaceEdit.set(document.uri, edits);
+  if (!await vscode5.workspace.applyEdit(workspaceEdit)) {
+    vscode5.window.showWarningMessage("Could not apply the review comments.");
+    return 0;
+  }
+  return edits.length;
+}
 var redPenReviewCommand = async () => {
   const editor = vscode5.window.activeTextEditor;
   if (!editor || editor.selection.isEmpty) {
@@ -743,15 +800,15 @@ var redPenReviewCommand = async () => {
     vscode5.window.showErrorMessage("No workspace folder open");
     return;
   }
+  const target = reviewTarget(editor.document, editor.selection);
   if (!await ensureOpenAIKeyConfigured(workspaceRoot)) {
     return;
   }
   if (!await ensurePersonaReady(workspaceRoot, "don-socratic")) {
     return;
   }
-  const selectedText = editor.document.getText(editor.selection);
   console.log(
-    `[vscode-rhizome:red-pen] Command invoked \u2014 file: ${editor.document.fileName}, language: ${editor.document.languageId}, selectionLength: ${selectedText.length}`
+    `[vscode-rhizome:red-pen] Command invoked \u2014 file: ${editor.document.fileName}, language: ${editor.document.languageId}, selectionLength: ${target.text.length}`
   );
   try {
     const language = detectLanguage(editor.document.languageId);
@@ -768,6 +825,7 @@ var redPenReviewCommand = async () => {
 
 For each place that invites questioning, write a comment (in ${commentPrefix} syntax):
 
+Count line 1 as the first line of the text below.
 Format: "${commentPrefix} Line X: [observation]. [question]?"
 
 Examples:
@@ -776,43 +834,13 @@ ${commentPrefix} Lines 12-15: Checking membership in an array. Have you measured
 
 Here:
 
-${selectedText}`;
+${target.text}`;
         const response = await askPersonaWithPrompt("don-socratic", "don-socratic", prompt);
         console.log(`[vscode-rhizome:red-pen] Persona response received \u2014 length: ${response.length}`);
-        const fileLines = editor.document.getText().split("\n");
-        const insertions = parseCommentInsertion(response, fileLines, commentPrefix);
-        console.log(`[vscode-rhizome:red-pen] Parsed insertions \u2014 count: ${insertions.length}`);
-        const preview = formatInsertionPreview(insertions, fileLines);
-        const approved = await vscode5.window.showInformationMessage(
-          `Found ${insertions.length} suggested comments. Insert them?`,
-          "Show Preview",
-          "Insert All",
-          "Cancel"
-        );
-        if (approved === "Cancel") {
-          return;
+        const count = await approveReview(target, response, commentPrefix, false);
+        if (count) {
+          progress.report({ message: count + " reviews inserted! \u2713" });
         }
-        if (approved === "Show Preview") {
-          const doc = await vscode5.workspace.openTextDocument({
-            language: language === "python" ? "python" : "typescript",
-            content: preview
-          });
-          await vscode5.window.showTextDocument(doc);
-          return;
-        }
-        const sortedInsertions = [...insertions].sort((a, b) => b.lineNumber - a.lineNumber);
-        const edits = sortedInsertions.map((ins) => {
-          const insertPos = new vscode5.Position(ins.lineNumber, 0);
-          return new vscode5.TextEdit(
-            new vscode5.Range(insertPos, insertPos),
-            `${commentPrefix} \u{1F534} ${ins.comment}
-`
-          );
-        });
-        const workspaceEdit = new vscode5.WorkspaceEdit();
-        workspaceEdit.set(editor.document.uri, edits);
-        await vscode5.workspace.applyEdit(workspaceEdit);
-        progress.report({ message: `${insertions.length} reviews inserted! \u2713` });
       }
     );
   } catch (error) {
@@ -840,9 +868,10 @@ var redPenReviewFileCommand = async (fileUri) => {
     targetUri = activeEditor.document.uri;
   } else {
     activeEditor = vscode5.window.visibleTextEditors.find(
-      (editor) => editor.document.uri.fsPath === targetUri.fsPath
+      (editor) => editor.document.uri.toString() === targetUri.toString()
     );
   }
+  const openTarget = activeEditor && reviewTarget(activeEditor.document, activeEditor.selection);
   if (!await ensureOpenAIKeyConfigured(workspaceRoot)) {
     return;
   }
@@ -850,22 +879,9 @@ var redPenReviewFileCommand = async (fileUri) => {
     return;
   }
   try {
-    console.log(
-      `[vscode-rhizome:red-pen-file] Command invoked \u2014 target: ${targetUri?.fsPath ?? "unknown"}, selectionActive: ${activeEditor && !activeEditor.selection.isEmpty}`
-    );
-    const fileContent = await vscode5.workspace.fs.readFile(targetUri);
-    const fileText = new TextDecoder().decode(fileContent);
-    const doc = await vscode5.workspace.openTextDocument(targetUri);
-    const language = detectLanguage(doc.languageId);
+    const target = openTarget ?? reviewTarget(await vscode5.workspace.openTextDocument(targetUri));
+    const language = detectLanguage(target.document.languageId);
     const commentPrefix = language === "python" ? "#" : "//";
-    let textToReview = fileText;
-    let selectionStartLine = 0;
-    let selectionEndLine = fileText.split("\n").length;
-    if (activeEditor && !activeEditor.selection.isEmpty) {
-      textToReview = activeEditor.document.getText(activeEditor.selection);
-      selectionStartLine = activeEditor.selection.start.line;
-      selectionEndLine = activeEditor.selection.end.line;
-    }
     await vscode5.window.withProgress(
       {
         location: vscode5.ProgressLocation.Notification,
@@ -873,12 +889,13 @@ var redPenReviewFileCommand = async (fileUri) => {
         cancellable: false
       },
       async (progress) => {
-        const scopeMessage = activeEditor && !activeEditor.selection.isEmpty ? "Analyzing selection..." : "Analyzing entire file...";
+        const scopeMessage = target.isSelection ? "Analyzing selection..." : "Analyzing entire file...";
         progress.report({ message: scopeMessage });
         const prompt = `You are the don-socratic. Read this. What questions does it raise?
 
 For each place that invites questioning, write a comment (in ${commentPrefix} syntax):
 
+Count line 1 as the first line of the text below.
 Format: "${commentPrefix} Line X: [observation]. [question]?"
 
 Examples:
@@ -887,56 +904,15 @@ ${commentPrefix} Lines 45-50: Happy path handled. What about the sad one?
 
 Here:
 
-${textToReview}`;
+${target.text}`;
         const response = await askPersonaWithPrompt("don-socratic", "don-socratic", prompt);
         console.log(
           `[vscode-rhizome:red-pen-file] Persona response received \u2014 length: ${response.length}`
         );
-        const fileLines = fileText.split("\n");
-        let insertions = parseCommentInsertion(response, fileLines, commentPrefix);
-        console.log(
-          `[vscode-rhizome:red-pen-file] Parsed insertions before selection filter \u2014 count: ${insertions.length}`
-        );
-        if (activeEditor && !activeEditor.selection.isEmpty) {
-          insertions = insertions.filter(
-            (ins) => ins.lineNumber >= selectionStartLine && ins.lineNumber <= selectionEndLine
-          );
-          console.log(
-            `[vscode-rhizome:red-pen-file] Parsed insertions after selection filter \u2014 count: ${insertions.length}`
-          );
+        const count = await approveReview(target, response, commentPrefix, true);
+        if (count) {
+          progress.report({ message: count + " reviews inserted! \u2713" });
         }
-        const preview = formatInsertionPreview(insertions, fileLines);
-        const approved = await vscode5.window.showInformationMessage(
-          `Found ${insertions.length} suggested comments. Insert them?`,
-          "Show Preview",
-          "Insert All",
-          "Cancel"
-        );
-        if (approved === "Cancel") {
-          return;
-        }
-        if (approved === "Show Preview") {
-          const previewDoc = await vscode5.workspace.openTextDocument({
-            language: language === "python" ? "python" : "typescript",
-            content: preview
-          });
-          await vscode5.window.showTextDocument(previewDoc);
-          return;
-        }
-        const editor = await vscode5.window.showTextDocument(doc);
-        const sortedInsertions = [...insertions].sort((a, b) => b.lineNumber - a.lineNumber);
-        const edits = sortedInsertions.map((ins) => {
-          const insertPos = new vscode5.Position(ins.lineNumber, 0);
-          return new vscode5.TextEdit(
-            new vscode5.Range(insertPos, insertPos),
-            `${commentPrefix} \u{1F534} ${ins.comment}
-`
-          );
-        });
-        const workspaceEdit = new vscode5.WorkspaceEdit();
-        workspaceEdit.set(targetUri, edits);
-        await vscode5.workspace.applyEdit(workspaceEdit);
-        progress.report({ message: `${insertions.length} reviews inserted! \u2713` });
       }
     );
   } catch (error) {
